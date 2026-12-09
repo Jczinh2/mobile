@@ -1,0 +1,167 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function admin() {
+      return signedIn() && request.auth.token.get('admin', false) == true;
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data;
+    }
+    function hasRole(role) {
+      return signedIn() && profile().role == role;
+    }
+    function participant(ride) {
+      return signedIn() &&
+        (ride.passengerId == request.auth.uid || ride.driverId == request.auth.uid);
+    }
+    function validVehicle(vehicle) {
+      return vehicle in ['Moto', 'Carro'];
+    }
+    function only(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+    function activePath(uid) {
+      return /databases/$(database)/documents/activeRides/$(uid);
+    }
+    function ridePath(id) {
+      return /databases/$(database)/documents/rides/$(id);
+    }
+    function detailsPath(id) {
+      return /databases/$(database)/documents/rides/$(id)/private/details;
+    }
+    function settingsPath() {
+      return /databases/$(database)/documents/settings/rates;
+    }
+    function location(point) {
+      return point is latlng &&
+        point.latitude() >= -90 && point.latitude() <= 90 &&
+        point.longitude() >= -180 && point.longitude() <= 180;
+    }
+    function within(value, low, high) {
+      return value is number && value >= low && value <= high;
+    }
+    function baseFare(ride, rates) {
+      return ride.vehicle == 'Moto'
+        ? 3 + ride.km * rates.moto + ride.minutes * 0.15
+        : 5 + ride.km * rates.car + ride.minutes * 0.25;
+    }
+    function validFare(ride) {
+      let rates = exists(settingsPath())
+        ? get(settingsPath()).data
+        : {'moto': 1.5, 'car': 2.0, 'commission': 15};
+      let base = baseFare(ride, rates);
+      let minimum = ride.vehicle == 'Moto' ? 5 : 8;
+      let fare = base < minimum ? minimum : base;
+      return ride.commission == rates.commission &&
+        within(ride.price, fare - 0.000001, fare + 0.000001);
+    }
+    function lockedAfter(uid, id) {
+      return !exists(activePath(uid)) && getAfter(activePath(uid)).data.rideId == id;
+    }
+    function terminal(status) {
+      return status in ['completed', 'cancelled'];
+    }
+    function releasedAfter(ride) {
+      return !existsAfter(activePath(ride.passengerId)) &&
+        (ride.driverId == null || !existsAfter(activePath(ride.driverId)));
+    }
+
+    match /profiles/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid &&
+        only(request.resource.data, ['role', 'vehicle']) &&
+        ((request.resource.data.role == 'passenger' && request.resource.data.vehicle == null) ||
+         (request.resource.data.role == 'driver' && validVehicle(request.resource.data.vehicle)));
+    }
+
+    match /settings/rates {
+      allow get: if signedIn();
+      allow create, update: if admin() &&
+        only(request.resource.data, ['moto', 'car', 'commission']) &&
+        within(request.resource.data.moto, 0.5, 5) &&
+        within(request.resource.data.car, 0.5, 5) &&
+        request.resource.data.commission is int &&
+        within(request.resource.data.commission, 0, 30);
+    }
+
+    match /activeRides/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid &&
+        only(request.resource.data, ['rideId']) &&
+        request.resource.data.rideId is string &&
+        validLock(uid, request.resource.data.rideId);
+      allow delete: if participant(get(ridePath(resource.data.rideId)).data) &&
+        terminal(getAfter(ridePath(resource.data.rideId)).data.status);
+
+      function validLock(uid, id) {
+        let ride = getAfter(ridePath(id)).data;
+        return (ride.status == 'requested' && ride.passengerId == uid && !exists(ridePath(id))) ||
+          (ride.status == 'accepted' && ride.driverId == uid &&
+            get(ridePath(id)).data.status == 'requested');
+      }
+    }
+
+    match /rides/{id} {
+      allow read: if admin() || participant(resource.data) ||
+        (resource.data.status == 'requested' && hasRole('driver') &&
+          resource.data.vehicle == profile().vehicle);
+      allow create: if hasRole('passenger') && validRequest(request.resource.data) &&
+        lockedAfter(request.auth.uid, id) && existsAfter(detailsPath(id));
+      allow update: if signedIn() &&
+        (validAcceptance(resource.data, request.resource.data) ||
+          validProgress(resource.data, request.resource.data));
+
+      function validRequest(ride) {
+        return only(ride, [
+          'passengerId', 'driverId', 'status', 'vehicle', 'payment',
+          'km', 'minutes', 'price', 'commission', 'createdAt'
+        ]) &&
+        ride.passengerId == request.auth.uid && ride.driverId == null &&
+        ride.status == 'requested' && ride.createdAt == request.time &&
+        validVehicle(ride.vehicle) && ride.payment in ['Pix', 'Dinheiro', 'Cartão'] &&
+        within(ride.km, 0.000001, 500) && within(ride.minutes, 0, 600) &&
+        validFare(ride);
+      }
+      function validAcceptance(before, after) {
+        return before.status == 'requested' && after.status == 'accepted' &&
+          after.diff(before).affectedKeys().hasOnly(['status', 'driverId']) &&
+          after.driverId == request.auth.uid && hasRole('driver') &&
+          before.vehicle == profile().vehicle && lockedAfter(request.auth.uid, id);
+      }
+      function validProgress(before, after) {
+        return after.diff(before).affectedKeys().hasOnly(['status']) &&
+          ((before.driverId == request.auth.uid &&
+            ((before.status == 'accepted' && after.status == 'underway') ||
+             (before.status == 'underway' && after.status == 'completed' && releasedAfter(before)))) ||
+           (before.passengerId == request.auth.uid && before.status in ['requested', 'accepted'] &&
+            after.status == 'cancelled' && releasedAfter(before)));
+      }
+
+      match /private/details {
+        allow get: if participant(get(ridePath(id)).data);
+        allow create: if signedIn() && !exists(ridePath(id)) &&
+          getAfter(ridePath(id)).data.passengerId == request.auth.uid &&
+          only(request.resource.data, ['origin', 'destination', 'pickup']) &&
+          address(request.resource.data.origin) && address(request.resource.data.destination) &&
+          location(request.resource.data.pickup);
+        allow update: if signedIn() && driverCanShareLocation() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'driverLocation', 'driverLocationAt'
+          ]) &&
+          location(request.resource.data.driverLocation) &&
+          request.resource.data.driverLocationAt == request.time;
+
+        function address(value) {
+          return value is string && value.size() > 0 && value.size() <= 160;
+        }
+        function driverCanShareLocation() {
+          let ride = get(ridePath(id)).data;
+          return ride.driverId == request.auth.uid && ride.status in ['accepted', 'underway'];
+        }
+      }
+    }
+  }
+}

@@ -4,14 +4,19 @@ workflows:
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
-      flutter: stable
+      flutter: 3.32.8
     scripts:
       - name: Preparar projeto
         script: bash scripts/prepare.sh
       - name: Analisar código
         script: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Gerar APK de teste
-        script: flutter build apk --debug
+        script: |
+          flutter build apk --debug \
+            --dart-define="FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}" \
+            --dart-define="FIREBASE_API_KEY=${FIREBASE_ANDROID_API_KEY:-}" \
+            --dart-define="FIREBASE_APP_ID=${FIREBASE_ANDROID_APP_ID:-}" \
+            --dart-define="FIREBASE_SENDER_ID=${FIREBASE_SENDER_ID:-}"
     artifacts:
       - build/app/outputs/flutter-apk/app-debug.apk
   ios-demo:
@@ -19,7 +24,7 @@ workflows:
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
-      flutter: stable
+      flutter: 3.32.8
       xcode: latest
     scripts:
       - name: Preparar projeto
@@ -27,7 +32,12 @@ workflows:
       - name: Analisar código
         script: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Compilar iOS sem assinatura
-        script: flutter build ios --release --no-codesign
+        script: |
+          flutter build ios --release --no-codesign \
+            --dart-define="FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}" \
+            --dart-define="FIREBASE_API_KEY=${FIREBASE_IOS_API_KEY:-}" \
+            --dart-define="FIREBASE_APP_ID=${FIREBASE_IOS_APP_ID:-}" \
+            --dart-define="FIREBASE_SENDER_ID=${FIREBASE_SENDER_ID:-}"
       - name: Empacotar aplicativo não assinado
         script: |
           mkdir -p artifacts
